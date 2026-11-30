@@ -186,6 +186,7 @@ public enum TransformMessages {
     /// is enabled on later turns.
     static func dropsCrossModelThinking(for model: Model) -> Bool {
         if model.behaviorProvider == "anthropic" { return true }
+        if model.api == "anthropic-messages", model.compat?.requiresThinkingAsText != true { return true }
         if URL(string: model.baseURL)?.host?.lowercased() == "api.anthropic.com" { return true }
         let range = NSRange(model.id.startIndex..., in: model.id)
         return claudeModelPattern.firstMatch(in: model.id, range: range) != nil
@@ -479,12 +480,19 @@ public enum TransformMessages {
     /// replacement scalar or escaped sequences; this pass guards against any
     /// remaining unpaired surrogate scalars before encoding.
     public static func sanitizeSurrogates(_ messages: [Message]) -> [Message] {
+        sanitizeSurrogates(messages, transform: sanitize)
+    }
+
+    static func sanitizeSurrogates(
+        _ messages: [Message],
+        transform: (String) -> String
+    ) -> [Message] {
         messages.map { message in
             switch message {
             case .user(var u):
                 u.content = u.content.map { block in
                     if case .text(var t) = block {
-                        t.text = sanitize(t.text)
+                        t.text = transform(t.text)
                         return .text(t)
                     }
                     return block
@@ -494,10 +502,13 @@ public enum TransformMessages {
                 a.content = a.content.map { block in
                     switch block {
                     case .text(var t):
-                        t.text = sanitize(t.text)
+                        t.text = transform(t.text)
                         return .text(t)
                     case .thinking(var th):
-                        th.thinking = sanitize(th.thinking)
+                        if preservesThinkingVerbatim(th) {
+                            return .thinking(th)
+                        }
+                        th.thinking = transform(th.thinking)
                         return .thinking(th)
                     case .toolCall, .fallback:
                         return block
@@ -507,7 +518,7 @@ public enum TransformMessages {
             case .toolResult(var r):
                 r.content = r.content.map { block in
                     if case .text(var t) = block {
-                        t.text = sanitize(t.text)
+                        t.text = transform(t.text)
                         return .text(t)
                     }
                     return block
@@ -517,6 +528,12 @@ public enum TransformMessages {
                 return message
             }
         }
+    }
+
+    /// Signed or redacted thinking blocks carry provider-verified payloads
+    /// (such as Anthropic cryptographic signatures) that must stay byte-exact.
+    static func preservesThinkingVerbatim(_ thinking: ThinkingContent) -> Bool {
+        thinking.redacted == true || thinking.thinkingSignature?.isEmpty == false
     }
 
     /// Replace any lone surrogate scalars with U+FFFD.

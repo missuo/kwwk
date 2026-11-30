@@ -39,7 +39,81 @@ struct CompactionSerializationTests {
         #expect(serialized.contains(#""toolCallId":"same-name-2""#))
         #expect(serialized.contains(#""isError":true"#))
         #expect(serialized.contains(#"errno"#))
-        #expect(serialized.contains("checked the invariant"))
+        #expect(!serialized.contains("checked the invariant"))
+        #expect(!serialized.contains(#""thinking""#))
+        #expect(!serialized.contains("[content elided"))
+    }
+
+    @Test("omits thinking by default and supports explicit opt-in with bounded size")
+    func omitsThinkingByDefaultAndAllowsExplicitOptIn() {
+        #expect(AgentContextCompactionConfig().thinkingByteLimit == 0)
+        #expect(CompactionTranscriptSerializer.Limits().thinkingBytes == 0)
+
+        let longThinking = "THINK-HEAD-" + String(repeating: "r", count: 500) + "-THINK-TAIL"
+        let messages: [Message] = [
+            .assistant(AssistantMessage(
+                content: [
+                    .thinking(ThinkingContent(thinking: longThinking)),
+                    .text(TextContent(text: "visible answer")),
+                ],
+                api: "faux",
+                provider: "faux",
+                model: "faux"
+            )),
+        ]
+
+        let defaultSerialized = CompactionTranscriptSerializer.serialize(messages)
+        #expect(!defaultSerialized.contains(#""thinking""#))
+        #expect(!defaultSerialized.contains("THINK-HEAD-"))
+        #expect(!defaultSerialized.contains("[content elided"))
+        #expect(defaultSerialized.contains("visible answer"))
+
+        let optInUnbounded = CompactionTranscriptSerializer.serialize(
+            messages,
+            limits: .init(thinkingBytes: 8_000)
+        )
+        #expect(optInUnbounded.contains(#""thinking""#))
+        #expect(optInUnbounded.contains("THINK-HEAD-"))
+        #expect(optInUnbounded.contains("-THINK-TAIL"))
+
+        let optInBounded = CompactionTranscriptSerializer.serialize(
+            messages,
+            limits: .init(thinkingBytes: 140)
+        )
+        #expect(optInBounded.contains(#""thinking""#))
+        #expect(optInBounded.contains("THINK-HEAD-"))
+        #expect(optInBounded.contains("-THINK-TAIL"))
+        #expect(optInBounded.contains("middle elided"))
+    }
+
+    @Test("thinking-only assistant message serializes cleanly without thinking key under default config")
+    func thinkingOnlyAssistantMessageOmitsThinkingKeyByDefault() throws {
+        let messages: [Message] = [
+            .assistant(AssistantMessage(
+                content: [
+                    .thinking(ThinkingContent(thinking: "internal chain of thought only", thinkingSignature: "sig-1")),
+                ],
+                api: "faux",
+                provider: "faux",
+                model: "faux",
+                stopReason: .stop
+            )),
+        ]
+
+        let defaultConfig = AgentContextCompactionConfig()
+        let serialized = CompactionTranscriptSerializer.serialize(
+            messages,
+            limits: defaultConfig.transcriptLimits
+        )
+        #expect(!serialized.contains(#""thinking""#))
+        #expect(!serialized.contains("internal chain of thought only"))
+        #expect(!serialized.contains("[content elided"))
+
+        let data = try #require(serialized.data(using: .utf8))
+        let json = try JSONDecoder().decode([String: JSONValue].self, from: data)
+        #expect(json["role"] == .string("assistant"))
+        #expect(json["thinking"] == nil)
+        #expect(json["stopReason"] == .string("stop"))
     }
 
     @Test("recursively removes child session ids from tool result details")
