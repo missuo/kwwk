@@ -343,6 +343,7 @@ struct MCPLoopbackServerTests {
             descriptor: MCPTool(name: "slow_concurrent", description: "Late concurrent call"),
             lane: .concurrent
         ) { _ in
+            log.withLockedValue { $0.append("start:late") }
             try? await Task.sleep(nanoseconds: 80_000_000)
             return MCPCallToolResult(
                 content: [.text("stale")],
@@ -357,7 +358,11 @@ struct MCPLoopbackServerTests {
         let lateCall = Task {
             try await callTool("slow_concurrent")
         }
-        try await Task.sleep(nanoseconds: 20_000_000)
+        // The handler runs inside the interceptor's `next()`, so once it has
+        // started the call is pinned to the old turn. A fixed sleep here raced
+        // a slow CI runner: the request could reach the gate after the turn
+        // boundary and legitimately latch the new turn.
+        await waitForLogEntry("start:late")
         await gate.beginNewTurn()
         _ = try await lateCall.value
         #expect(!(await gate.isPaused))
