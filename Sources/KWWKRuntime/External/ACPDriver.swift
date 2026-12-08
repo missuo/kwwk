@@ -22,8 +22,24 @@ public struct ACPDriverConfig: Sendable {
     /// Name of the host MCP server entry passed to ACP `session/new` / `session/load`.
     public var mcpServerName: String
     public var permissionHandler: (@Sendable (ACPRequestPermissionParams) async -> ACPPermissionOutcome)?
-    /// Optional builder producing ACP `_meta` for `session/new` / `session/load`.
-    public var sessionMetaBuilder: (@Sendable (RuntimeSessionConfig) -> JSONValue?)?
+    /// Client capabilities advertised during ACP `initialize`. Explicitly
+    /// disables client `fs.writeTextFile` and `terminal` by default so ACP
+    /// agents preserve native diff editing instead of downgrading to whole-file
+    /// client writes.
+    public var clientCapabilities: JSONValue
+    /// Optional ACP `authenticate` method ID invoked eagerly when advertised in
+    /// the server's `initialize.authMethods`.
+    public var authMethodId: String?
+    /// Optional builder producing ACP `_meta` for `session/new` / `session/resume` / `session/load`.
+    public var sessionMetaBuilder: (@Sendable (RuntimeSessionConfig, ACPInitializeInfo) -> JSONValue?)?
+
+    public static let defaultClientCapabilities: JSONValue = .object([
+        "fs": .object([
+            "readTextFile": .bool(false),
+            "writeTextFile": .bool(false),
+        ]),
+        "terminal": .bool(false),
+    ])
 
     public init(
         runtimeId: RuntimeIdentifier,
@@ -44,7 +60,9 @@ public struct ACPDriverConfig: Sendable {
         filterBuiltinCodingTools: Bool = true,
         mcpServerName: String = "host",
         permissionHandler: (@Sendable (ACPRequestPermissionParams) async -> ACPPermissionOutcome)? = nil,
-        sessionMetaBuilder: (@Sendable (RuntimeSessionConfig) -> JSONValue?)? = nil
+        clientCapabilities: JSONValue = ACPDriverConfig.defaultClientCapabilities,
+        authMethodId: String? = nil,
+        sessionMetaBuilder: (@Sendable (RuntimeSessionConfig, ACPInitializeInfo) -> JSONValue?)? = nil
     ) {
         self.runtimeId = runtimeId
         self.command = command
@@ -57,6 +75,8 @@ public struct ACPDriverConfig: Sendable {
         self.filterBuiltinCodingTools = filterBuiltinCodingTools
         self.mcpServerName = mcpServerName
         self.permissionHandler = permissionHandler
+        self.clientCapabilities = clientCapabilities
+        self.authMethodId = authMethodId
         self.sessionMetaBuilder = sessionMetaBuilder
     }
 
@@ -164,6 +184,7 @@ public final class ACPRuntimeSession: RuntimeSession {
         var takeoverQueue: [String] = []
         var accumulatedAssistantText = ""
         var extraEnv: [String: String] = [:]
+        var pendingContextHandoff: String?
     }
 
     public init(
@@ -203,7 +224,8 @@ public final class ACPRuntimeSession: RuntimeSession {
             acpSessionId: resumeSessionId ?? sessionConfig.sessionId,
             currentModel: sessionConfig.model,
             stopHookEnabled: stopHookEnabled,
-            stopHookIdle: stopHookEnabled ? true : nil
+            stopHookIdle: stopHookEnabled ? true : nil,
+            pendingContextHandoff: resumeSessionId == nil ? sessionConfig.initialContextHandoff : nil
         ))
     }
 
@@ -280,7 +302,12 @@ public final class ACPRuntimeSession: RuntimeSession {
         try client.start()
 
         do {
-            _ = try await client.initialize()
+            let initRaw = try await client.initialize(capabilities: driverConfig.clientCapabilities)
+            let initInfo = ACPClient.parseInitializeInfo(initRaw)
+            if let authMethodId = driverConfig.authMethodId,
+               initInfo.authMethodIds.contains(authMethodId) {
+                _ = try await client.authenticate(methodId: authMethodId)
+            }
             let mcpServers: [ACPMCPServerConfig]
             if let mcpURL = loopbackServer.url {
                 mcpServers = [
@@ -294,24 +321,29 @@ public final class ACPRuntimeSession: RuntimeSession {
                 mcpServers = []
             }
 
-            let meta = driverConfig.sessionMetaBuilder?(sessionConfig)
+            let meta = driverConfig.sessionMetaBuilder?(sessionConfig, initInfo)
             let existingId = state.withLockedValue { $0.acpSessionId }
             let sessionInfo: ACPSessionInfo
+            var resumedExistingSession = false
             if preferResume {
-                if let loaded = try? await client.loadSession(
-                    sessionId: existingId,
-                    cwd: sessionConfig.cwd,
-                    mcpServers: mcpServers,
-                    meta: meta
-                ) {
-                    sessionInfo = loaded
-                } else if let resumed = try? await client.resumeSession(
+                // Prefer `session/resume` over `session/load` so the agent resumes
+                // without replaying full historical `session/update` notifications.
+                if let resumed = try? await client.resumeSession(
                     sessionId: existingId,
                     cwd: sessionConfig.cwd,
                     mcpServers: mcpServers,
                     meta: meta
                 ) {
                     sessionInfo = resumed
+                    resumedExistingSession = true
+                } else if let loaded = try? await client.loadSession(
+                    sessionId: existingId,
+                    cwd: sessionConfig.cwd,
+                    mcpServers: mcpServers,
+                    meta: meta
+                ) {
+                    sessionInfo = loaded
+                    resumedExistingSession = true
                 } else {
                     sessionInfo = try await client.newSession(
                         cwd: sessionConfig.cwd,
@@ -329,7 +361,7 @@ public final class ACPRuntimeSession: RuntimeSession {
 
             let desiredModel = state.withLockedValue { $0.currentModel }
             if !desiredModel.isEmpty, sessionInfo.model != desiredModel {
-                _ = try? await client.setModel(sessionId: sessionInfo.sessionId, modelId: desiredModel)
+                _ = try await client.setModel(sessionId: sessionInfo.sessionId, modelId: desiredModel)
             }
 
             client.setUpdateHandler { [weak self] update in
@@ -343,6 +375,11 @@ public final class ACPRuntimeSession: RuntimeSession {
                 state.acpSessionId = sessionInfo.sessionId
                 if let reportedModel = sessionInfo.model, desiredModel.isEmpty {
                     state.currentModel = reportedModel
+                }
+                if resumedExistingSession {
+                    state.pendingContextHandoff = nil
+                } else if preferResume, state.pendingContextHandoff == nil {
+                    state.pendingContextHandoff = sessionConfig.initialContextHandoff
                 }
                 return true
             }
@@ -614,15 +651,18 @@ public final class ACPRuntimeSession: RuntimeSession {
             }
 
             do {
+                let pendingHandoff = state.withLockedValue { $0.pendingContextHandoff }
+                let promptText = RuntimeContextHandoff.prependInlineHandoff(pendingHandoff, to: text)
                 let result = try await client.prompt(
                     sessionId: sessionId,
-                    text: text,
+                    text: promptText,
                     images: options.images,
                     meta: options.metadata.isEmpty ? nil : .object(options.metadata),
                     timeoutMs: options.timeoutMs
                 )
                 turnGate.withLockedValue { $0.completed = true }
                 watchdog.cancel()
+                state.withLockedValue { $0.pendingContextHandoff = nil }
 
                 let finalText = state.withLockedValue { $0.accumulatedAssistantText }
                 let noticeFailure = RuntimeNoticeFailureClassifier.classify(finalText)
