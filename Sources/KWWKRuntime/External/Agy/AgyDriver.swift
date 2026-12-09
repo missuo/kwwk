@@ -39,6 +39,14 @@ public struct AgyDriverConfig: Sendable {
     /// `Stop` hook callback when no `Stop` hook was received during the turn.
     /// Prevents permanent deadlocks if `agy` fails to invoke the hook.
     public var stopHookGraceSeconds: TimeInterval
+    /// Pass `--dangerously-skip-permissions` to `agy acp` so headless ACP turns
+    /// auto-approve tool permissions without secondary review-guardian calls.
+    /// Defaults to `false` as a conservative library default for non-sandbox
+    /// hosts; sandboxed callers (such as `AirBuildEnvironment`) should
+    /// explicitly pass `dangerouslySkipPermissions: true`.
+    public var dangerouslySkipPermissions: Bool
+    /// Optional `--log-file <path>` passed to `agy acp` for CLI diagnostics.
+    public var logFilePath: String?
 
     public init(
         binary: String = "agy",
@@ -52,7 +60,9 @@ public struct AgyDriverConfig: Sendable {
         materializeSkills: Bool = true,
         skillsBudgetBytes: Int = AgySkillsMaterializer.defaultBudgetBytes,
         permissionHandler: (@Sendable (ACPRequestPermissionParams) async -> ACPPermissionOutcome)? = nil,
-        stopHookGraceSeconds: TimeInterval = 2.0
+        stopHookGraceSeconds: TimeInterval = 2.0,
+        dangerouslySkipPermissions: Bool? = nil,
+        logFilePath: String? = nil
     ) {
         self.binary = binary
         self.appDataDir = appDataDir
@@ -66,6 +76,8 @@ public struct AgyDriverConfig: Sendable {
         self.skillsBudgetBytes = skillsBudgetBytes
         self.permissionHandler = permissionHandler
         self.stopHookGraceSeconds = max(0, stopHookGraceSeconds)
+        self.dangerouslySkipPermissions = dangerouslySkipPermissions ?? false
+        self.logFilePath = logFilePath
     }
 }
 
@@ -312,6 +324,20 @@ public final class AgyDriver: RuntimeDriver {
         }
         args.append(contentsOf: ["--gemini-dir", resolvedGeminiDir.path])
         isolatedEnv["GEMINI_CLI_HOME"] = resolvedGeminiDir.path
+        if driverConfig.dangerouslySkipPermissions,
+           !driverConfig.extraArgs.contains("--dangerously-skip-permissions"),
+           !config.extraArgs.contains("--dangerously-skip-permissions") {
+            args.append("--dangerously-skip-permissions")
+        }
+        let hasExplicitLogFile: ([String]) -> Bool = { list in
+            list.contains { $0 == "--log-file" || $0.hasPrefix("--log-file=") }
+        }
+        if let logFilePath = driverConfig.logFilePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !logFilePath.isEmpty,
+           !hasExplicitLogFile(driverConfig.extraArgs),
+           !hasExplicitLogFile(config.extraArgs) {
+            args.append(contentsOf: ["--log-file", logFilePath])
+        }
         args.append(contentsOf: driverConfig.extraArgs)
 
         let acpConfig = ACPDriverConfig(
